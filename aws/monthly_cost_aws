@@ -1,0 +1,38 @@
+#!/bin/zsh
+
+fetch_cost() {
+  aws ce get-cost-and-usage \
+    --time-period Start=$1,End=$2 \
+    --granularity MONTHLY \
+    --metrics UnblendedCost \
+    --query 'ResultsByTime[0].Total.UnblendedCost.[Amount,Unit]' \
+    --output text
+}
+
+print_row() {
+  local label=$1 amount=$2 unit=$3
+  printf '│ %-15s │ %10.2f %-3s │\n' $label $amount $unit
+}
+
+last_month_start=$(date -v1d -v-1m +%Y-%m-%d)
+this_month_start=$(date +%Y-%m-01)
+tomorrow=$(date -v+1d +%Y-%m-%d)
+
+last_month=$(fetch_cost $last_month_start $this_month_start) || exit 1
+month_to_date=$(fetch_cost $this_month_start $tomorrow) || exit 1
+
+# bright orange-red, only when writing to a terminal
+color='' reset=''
+if [[ -t 1 ]]; then
+  color=$'\e[38;5;202m'
+  reset=$'\e[0m'
+fi
+
+print -n $color
+print '┌─────────────────┬────────────────┐'
+printf '│ %-15s │ %14s │\n' 'Period' 'Cost'
+print '├─────────────────┼────────────────┤'
+print_row 'Last full month' ${=last_month}
+print_row 'Month to date' ${=month_to_date}
+print '└─────────────────┴────────────────┘'
+print -n $reset
