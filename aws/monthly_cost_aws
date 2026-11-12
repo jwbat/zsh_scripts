@@ -29,10 +29,12 @@ if [[ -t 1 ]]; then
 fi
 
 print -n $color
-print '┌─────────────────┬────────────────┐'
+print '┌──────────────────────────────────┐'
+print '│ AWS Monthly Charges              │'
+print '├─────────────────┬────────────────┤'
 printf '│ %-15s │ %14s │\n' 'Period' 'Cost'
 print '├─────────────────┼────────────────┤'
 print_row 'Last full month' ${=last_month}
-print_row 'Month to date' ${=month_to_date}
+print_row 'Month-to-date' ${=month_to_date}
 print '└─────────────────┴────────────────┘'
 print -n $reset
