@@ -1,0 +1,63 @@
+AWS credentials notes  (2026-12-15)
+=====================================
+
+Setup
+-----
+- Two AWS SSO profiles in ~/.aws/config:
+    personal  -> account 559612528400  (sso-session "personal")
+    ubx-sso   -> account 508328745727  (sso-session "ubx")
+- `a-` (this dir) is the menu for showing/switching/logging in. `a- h` lists options.
+  The `a-` function in ~/.zshrc (really ~/.dotfiles/.zshrc) applies the chosen
+  profile to the current shell only, so different terminals can use different accounts.
+- Switching profile and logging in are separate. An SSO login is cached machine-wide
+  (~/.aws/sso/cache), so logging in once covers every shell using that profile.
+- New shells default to personal (~/.zprofile: AWS_PROFILE=${AWS_PROFILE:-personal}).
+- Option LOGIN_ON_SWITCH at the top of `a-`: ask | yes | no.
+
+How scripts get credentials
+---------------------------
+- Scripts launched from a shell inherit that shell's AWS_PROFILE, so the aws CLI,
+  boto3, and the AWS SDKs use that profile's SSO credentials. No code change needed;
+  just be logged in (a- lp / a- lu).
+- Exceptions:
+    * Scripts that hardcode a profile (--profile X, AWS_PROFILE=X, docker -e AWS_PROFILE=X)
+      use that profile regardless of the shell.
+    * cron / launchd jobs don't inherit the shell env; set a profile in the job.
+    * SSO tokens expire (typically 8-12h). "Token expired" => log in again.
+    * Code that passes keys explicitly (boto3.Session(aws_access_key_id=...), e.g. in
+      the ubx repos) doesn't use the profile or the credentials file at all.
+- Gotcha: the Go SDK (aws-sdk-go-v2) prefers static keys in ~/.aws/credentials over
+  SSO for the same profile name; the aws CLI prefers SSO. That's why docsearch-cli
+  was still using the old personal key. With the keys removed it uses SSO.
+
+Docker containers (e.g. dsrun in .zshrc)
+----------------------------------------
+- dsrun mounts ~/.aws read-only and sets AWS_PROFILE=personal. Works if the SDK in the
+  image supports sso_session and the token is valid. Not yet tested (Docker wasn't running).
+- If it fails, minimal fix: pass the SSO creds in as env vars instead, e.g. in dsrun:
+      docker run --rm \
+          $(aws configure export-credentials --profile personal --format env-no-export \
+              | sed 's/^/-e /') \
+          ...
+
+Old static access keys (cleanup 2026-12-15)
+-------------------------------------------
+- personal: IAM user "james", key AKIAYES4...47OM (created 2022-10-26).
+    Set INACTIVE in AWS (reversible). Removed from ~/.aws/credentials.
+    Last used 2026-12-15 by docsearch-cli (S3); docsearch-cli verified working via SSO after.
+    Backup of old credentials file (temporary, reboot may clear it):
+      /private/tmp/claude-501/s/684015126610/scratchpad/aws-credentials.personal.bak
+- ubx: key AKIAXMWW...RD5A, account 508328745727. Not found under any listable IAM user;
+    SSO admin role is denied iam:GetAccessKeyLastUsed (org policy). Removed from
+    ~/.aws/credentials only; key is still ACTIVE in AWS -- for ubx admins to handle.
+- ~/.aws/credentials is now empty.
+
+TODO
+----
+- [ ] After a few days with nothing broken: delete the personal key in AWS
+      (aws iam delete-access-key --user-name james --access-key-id <id> --profile personal)
+      and delete the backup file above.
+- [ ] Test dsrun with Docker running; apply the export-credentials fix if needed.
+- [ ] Ask ubx admins to deactivate/delete key AKIAXMWW...RD5A.
+- [ ] Commit a- (scripts repo) and .zshrc (~/.dotfiles).
+- [ ] Optional: add SSO login passwords to macOS Keychain instead of ~/.zprofile.

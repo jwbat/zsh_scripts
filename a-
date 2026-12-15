@@ -1,0 +1,185 @@
+#!/bin/zsh
+# a- : AWS account switcher (per shell session)
+#
+# A script can't change its parent shell's environment, so ~/.zshrc defines an
+# `a-` wrapper function that runs this script and exports whatever profile it
+# writes to $A_PROFILE_OUT. Run without the wrapper, switching just prints a hint.
+#
+# Usage:  a-            menu
+#         a- <choice>   run one item directly, e.g.  a- 2   a- p   a- st
+
+# ---- settings -------------------------------------------------------------
+LOGIN_ON_SWITCH="ask"          # when switching to a logged-out profile: ask | yes | no
+PW_CLEAR_SECS=45               # clear copied password from clipboard after N seconds
+
+PROFILES=(personal ubx-sso)
+typeset -A PW_VAR=(            # profile -> env var holding its SSO password (~/.zprofile)
+  personal  SSO_PASSWORD_PERSONAL
+  ubx-sso   SSO_PASSWORD_UBX
+)
+
+# ---- helpers --------------------------------------------------------------
+c_dim=$'\e[2m' c_grn=$'\e[32m' c_red=$'\e[31m' c_yel=$'\e[33m' c_bold=$'\e[1m' c_off=$'\e[0m'
+
+current() { print -r -- "${AWS_PROFILE:-<none>}" }
+
+need_profile() {
+  if [[ -z $AWS_PROFILE ]]; then
+    print "${c_red}No AWS_PROFILE set in this shell. Switch first (a- p / a- u).${c_off}" >&2
+    return 1
+  fi
+}
+
+# caller ARN, or nothing if not logged in
+typeset -A ACCOUNT_LABEL=(     # account id -> short name shown after the ARN
+  559612528400  personal
+  508328745727  ubx
+)
+
+# caller ARN plus "(label)", or nothing if not logged in
+caller_arn() {
+  local arn acct
+  arn=$(aws sts get-caller-identity --profile "$1" --query Arn --output text 2>/dev/null) || return
+  [[ -z $arn ]] && return
+  acct=${${(s.:.)arn}[4]}                  # arn:aws:sts::<acct>:... -> 4th non-empty field
+  print -r -- "$arn  (${ACCOUNT_LABEL[$acct]:-unknown account})"
+}
+
+copy_pw() {
+  local var=${PW_VAR[$1]} pw
+  [[ -z $var ]] && return 0
+  pw=${(P)var}
+  if [[ -z $pw ]]; then
+    print "${c_yel}\$$var not set in this shell (open a new shell or: source ~/.zprofile) — not copying password.${c_off}"
+    return 0
+  fi
+  print -rn -- "$pw" | pbcopy
+  print "${c_dim}Password for $1 copied to clipboard (cleared in ${PW_CLEAR_SECS}s).${c_off}"
+  # clear later, but only if the clipboard still holds the password
+  ( sleep $PW_CLEAR_SECS; [[ "$(pbpaste)" == "$pw" ]] && pbcopy </dev/null ) &!
+}
+
+set_profile() {
+  if [[ -n $A_PROFILE_OUT ]]; then
+    print -r -- "$1" > "$A_PROFILE_OUT"
+    print "Switched to profile: ${c_bold}$1${c_off}"
+  else
+    print "${c_yel}Not run via the a- shell function; run:  export AWS_PROFILE=$1${c_off}"
+  fi
+}
+
+# ---- actions --------------------------------------------------------------
+show() {
+  local p=${AWS_PROFILE:-} arn
+  print "Profile: ${c_bold}$(current)${c_off}"
+  [[ -z $p ]] && return
+  arn=$(caller_arn "$p")
+  if [[ -n $arn ]]; then print "Caller:  ${c_grn}$arn${c_off}"
+  else print "Caller:  ${c_red}not logged in / token expired${c_off}"; fi
+}
+
+switch_to() {
+  local p=$1
+  set_profile "$p"
+  AWS_PROFILE=$p
+  local arn=$(caller_arn "$p")
+  if [[ -n $arn ]]; then
+    print "Caller:  ${c_grn}$arn${c_off}"
+    return
+  fi
+  case $LOGIN_ON_SWITCH in
+    yes) sso_login "$p" nocheck ;;
+    ask)
+      read -q "?${c_yel}$p is not logged in — login now? [y/N] ${c_off}"; local ans=$?; print
+      (( ans == 0 )) && sso_login "$p" nocheck ;;
+    *) print "${c_yel}$p is not logged in.${c_off}" ;;
+  esac
+}
+
+# returns 0 to proceed with login; if already logged in, asks first
+should_login() {
+  local arn=$(caller_arn "$1")
+  [[ -z $arn ]] && return 0
+  print "${c_grn}$1 is already logged in${c_off}  ${c_dim}($arn)${c_off}"
+  read -q "?Log in again anyway? [y/N] "; local ans=$?; print
+  return $ans
+}
+
+sso_login() {
+  [[ $2 == nocheck ]] || should_login "$1" || return 0
+  copy_pw "$1"
+  aws sso login --profile "$1" || return
+  local arn=$(caller_arn "$1")
+  print "Logged in: ${c_bold}$1${c_off}  ${c_dim}($arn)${c_off}"
+  if [[ $1 != $AWS_PROFILE ]]; then
+    local short=${${1/personal/p}/ubx-sso/u}
+    print "${c_yel}This shell is still on: $(current)   — switch with: a- $short${c_off}"
+  fi
+}
+
+console() {
+  need_profile || return 1
+  copy_pw "$AWS_PROFILE"
+  GRANTED_ALIAS_CONFIGURED=true assumego -c "$AWS_PROFILE" >/dev/null
+}
+
+sso_logout() {
+  aws sso logout && print "Logged out of all AWS SSO sessions (CLI token cache)."
+}
+
+login_status() {
+  local p tmp=$(mktemp -d)
+  for p in $PROFILES; do caller_arn "$p" > "$tmp/$p" & done
+  wait
+  for p in $PROFILES; do
+    local arn=$(<"$tmp/$p") mark=" "
+    [[ $p == $AWS_PROFILE ]] && mark="*"
+    if [[ -n $arn ]]; then printf "%s %-10s ${c_grn}logged in${c_off}  ${c_dim}%s${c_off}\n" "$mark" "$p" "$arn"
+    else printf "%s %-10s ${c_red}not logged in / expired${c_off}\n" "$mark" "$p"; fi
+  done
+  rm -rf "$tmp"
+}
+
+cost() { need_profile || return 1; monthly_cost_aws }
+
+menu() {
+  cat <<EOF
+${c_bold}a-${c_off}   [current: ${c_bold}$(current)${c_off}]
+  1) show current profile & caller      ${c_dim}who  w${c_off}
+  2) switch to personal                 ${c_dim}p${c_off}
+  3) switch to ubx-sso                  ${c_dim}u${c_off}
+  4) SSO login personal                 ${c_dim}lp${c_off}
+  5) SSO login ubx-sso                  ${c_dim}lu${c_off}
+  6) open console (current profile)     ${c_dim}c${c_off}
+  7) SSO logout (all)                   ${c_dim}lo${c_off}
+  8) login status                       ${c_dim}st${c_off}
+  9) monthly cost (current profile)     ${c_dim}cost${c_off}
+  0) quit                               ${c_dim}q${c_off}
+EOF
+}
+
+run() {
+  case $1 in
+    1|who|w)       show ;;
+    2|p|personal)  switch_to personal ;;
+    3|u|ubx)       switch_to ubx-sso ;;
+    4|lp)          sso_login personal ;;
+    5|lu)          sso_login ubx-sso ;;
+    6|c)           console ;;
+    7|lo)          sso_logout ;;
+    8|st)          login_status ;;
+    9|cost)        cost ;;
+    0|q|"")        return 0 ;;
+    h|-h|--help)   menu ;;
+    *)             print "${c_red}Unknown choice: $1${c_off}" >&2; menu; return 2 ;;
+  esac
+}
+
+# ---- main -----------------------------------------------------------------
+if (( $# )); then
+  run "$1"
+else
+  menu
+  read "choice?> "
+  run "$choice"
+fi
